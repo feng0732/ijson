@@ -99,7 +99,21 @@ struct yajl_lexer_t {
     unsigned int strResume;
     int strHasEscapes;
     size_t strResumeOff;
+
+    /* Comments aren't buffered: a comment whose end lies beyond the current
+     * chunk is resumed by the next chunk from cmtState, rather than being
+     * buffered and re-lexed from its opening slash every chunk (which is
+     * quadratic in its length, and memory growing with it). cmtState is one of
+     * the YAJL_CMT_* values below. */
+    unsigned int cmtResume;
+    unsigned int cmtState;
 };
+
+/* comment lexing states, also used to resume comments spanning chunks */
+#define YAJL_CMT_AFTER_SLASH 1  /* slash seen, waiting for slash or star */
+#define YAJL_CMT_LINE        2  /* line comment, until newline */
+#define YAJL_CMT_BLOCK       3  /* block comment */
+#define YAJL_CMT_BLOCK_STAR  4  /* block comment, last byte was a star */
 
 #define readChar(lxr, txt, off)                      \
     (((lxr)->bufInUse && yajl_buf_len((lxr)->buf) && lxr->bufOff < yajl_buf_len((lxr)->buf)) ? \
@@ -480,45 +494,104 @@ yajl_lex_number(yajl_lexer lexer, const unsigned char * jsonText,
     return tok;
 }
 
+/* Lex (and discard) the text of a comment. *state says where the scanner is;
+ * YAJL_CMT_AFTER_SLASH means the opening slash was consumed but nothing after
+ * it, otherwise it continues a comment left unfinished by a previous chunk.
+ * On yajl_tok_comment *state holds the state the comment ended in; on
+ * yajl_tok_eof it holds the state to resume from, since comments are never
+ * buffered and each chunk therefore only scans its own bytes. */
 static yajl_tok
 yajl_lex_comment(yajl_lexer lexer, const unsigned char * jsonText,
-                 size_t jsonTextLen, size_t * offset)
+                 size_t jsonTextLen, size_t * offset, unsigned int * state)
 {
     unsigned char c;
+    unsigned int st = *state;
 
-    yajl_tok tok = yajl_tok_comment;
+    for (;;) {
+        /* Comments are just text to skip, so jump over runs of uninteresting
+         * bytes with memchr instead of reading them one at a time. Only the
+         * bytes that can end (or stop) a comment stop the scan. */
+        const unsigned char * p;
+        size_t len, skip;
 
-    RETURN_IF_EOF;
-    c = readChar(lexer, jsonText, offset);
-
-    /* either slash or star expected */
-    if (c == '/') {
-        /* now we throw away until end of line */
-        do {
-            RETURN_IF_EOF;
-            c = readChar(lexer, jsonText, offset);
-        } while (c != '\n');
-    } else if (c == '*') {
-        /* now we throw away until end of comment */
-        for (;;) {
-            RETURN_IF_EOF;
-            c = readChar(lexer, jsonText, offset);
-            if (c == '*') {
-                RETURN_IF_EOF;
-                c = readChar(lexer, jsonText, offset);
-                if (c == '/') {
-                    break;
-                } else {
-                    unreadChar(lexer, offset);
-                }
-            }
+        if (lexer->bufInUse && lexer->bufOff < yajl_buf_len(lexer->buf)) {
+            p = (const unsigned char *) yajl_buf_data(lexer->buf) + lexer->bufOff;
+            len = yajl_buf_len(lexer->buf) - lexer->bufOff;
         }
-    } else {
-        lexer->error = yajl_lex_invalid_char;
-        tok = yajl_tok_error;
-    }
+        else if (*offset < jsonTextLen) {
+            p = jsonText + *offset;
+            len = jsonTextLen - *offset;
+        }
+        else {
+            *state = st;
+            return yajl_tok_eof;
+        }
 
-    return tok;
+        if (st == YAJL_CMT_LINE) {
+            const unsigned char * nl = (const unsigned char *)memchr(p, '\n', len);
+            skip = nl ? (size_t)(nl - p) : len;
+        }
+        else if (st == YAJL_CMT_BLOCK) {
+            /* only a star can end a block comment; YAJL_CMT_BLOCK_STAR reads
+             * the byte right after a star individually, as it may be the
+             * comment-terminating slash */
+            const unsigned char * star = (const unsigned char *)memchr(p, '*', len);
+            skip = star ? (size_t)(star - p) : len;
+        }
+        else { /* YAJL_CMT_AFTER_SLASH: only the first byte matters */
+            skip = 0;
+        }
+
+        if (skip > 0) {
+            if (lexer->bufInUse && lexer->bufOff < yajl_buf_len(lexer->buf)) {
+                lexer->bufOff += skip;
+            }
+            else {
+                *offset += skip;
+            }
+            continue;
+        }
+
+        /* a byte is available: either the buffer still has some or the
+         * chunk does (the top of the loop returned otherwise) */
+        c = readChar(lexer, jsonText, offset);
+
+        switch (st) {
+        case YAJL_CMT_AFTER_SLASH:
+            /* either slash or star expected */
+            if (c == '/') {
+                st = YAJL_CMT_LINE;
+            } else if (c == '*') {
+                st = YAJL_CMT_BLOCK;
+            } else {
+                lexer->error = yajl_lex_invalid_char;
+                return yajl_tok_error;
+            }
+            break;
+        case YAJL_CMT_LINE:
+            /* throw away until end of line */
+            *state = YAJL_CMT_LINE;
+            return yajl_tok_comment;
+        case YAJL_CMT_BLOCK:
+            st = YAJL_CMT_BLOCK_STAR;
+            break;
+        case YAJL_CMT_BLOCK_STAR:
+            /* unlike the original code this doesn't unread a non-slash byte:
+             * the bytes it re-read were plain comment text, so consuming them
+             * instead of re-reading them keeps each byte scanned once (the
+             * difference matters for long runs of stars) */
+            if (c == '/') {
+                *state = YAJL_CMT_BLOCK_STAR;
+                return yajl_tok_comment;
+            }
+            st = c == '*' ? YAJL_CMT_BLOCK_STAR : YAJL_CMT_BLOCK;
+            break;
+        default:
+            assert(0);
+            lexer->error = yajl_lex_invalid_char;
+            return yajl_tok_error;
+        }
+    }
 }
 
 yajl_tok
@@ -544,6 +617,31 @@ yajl_lex_lex(yajl_lexer lexer, const unsigned char * jsonText,
         goto lexed;
     }
     lexer->strResume = 0;
+
+    if (lexer->cmtResume) {
+        /* comment started in a previous chunk: continue scanning it here.
+         * The comment is neither buffered nor re-read from its opening slash */
+        lexer->cmtResume = 0;
+        tok = yajl_lex_comment(lexer, (const unsigned char *) jsonText,
+                               jsonTextLen, offset, &lexer->cmtState);
+        if (tok != yajl_tok_comment) {
+            /* still inside the comment (resume it in the next chunk, with
+             * nothing buffered), or a malformed one (reported right away,
+             * as continuing below could mask the error at the chunk's end) */
+            if (tok == yajl_tok_eof) {
+                lexer->cmtResume = 1;
+                startOffset = jsonTextLen;
+                *offset = jsonTextLen;
+            }
+            goto lexed;
+        }
+        /* comment ended in this chunk; lexing continues right after it */
+        startOffset = *offset;
+        if (*offset >= jsonTextLen) {
+            tok = yajl_tok_eof;
+            goto lexed;
+        }
+    }
 
     for (;;) {
         assert(*offset <= jsonTextLen);
@@ -664,19 +762,32 @@ yajl_lex_lex(yajl_lexer lexer, const unsigned char * jsonText,
                  * - malformed comment opening (slash not followed by
                  *   '*' or '/') (tok_error)
                  * - eof hit. (tok_eof) */
-                tok = yajl_lex_comment(lexer, (const unsigned char *) jsonText,
-                                       jsonTextLen, offset);
-                if (tok == yajl_tok_comment) {
-                    /* "error" is silly, but that's the initial
-                     * state of tok.  guilty until proven innocent. */
-                    tok = yajl_tok_error;
-                    yajl_buf_clear(lexer->buf);
-                    lexer->bufInUse = 0;
-                    startOffset = *offset;
-                    break;
+                {
+                    unsigned int cmtState = YAJL_CMT_AFTER_SLASH;
+                    tok = yajl_lex_comment(lexer, (const unsigned char *) jsonText,
+                                           jsonTextLen, offset, &cmtState);
+                    if (tok == yajl_tok_comment) {
+                        /* comment fully lexed; it is not part of the token
+                         * stream, so restart the token right after it */
+                        tok = yajl_tok_error;
+                        yajl_buf_clear(lexer->buf);
+                        lexer->bufInUse = 0;
+                        startOffset = *offset;
+                        break;
+                    }
+                    if (tok == yajl_tok_eof) {
+                        /* the comment didn't end in this chunk: drop the
+                         * whitespace before it as well (comments carry no
+                         * meaning) and continue the comment from where it
+                         * stopped when the next chunk arrives */
+                        lexer->cmtState = cmtState;
+                        lexer->cmtResume = 1;
+                        startOffset = jsonTextLen;
+                        *offset = jsonTextLen;
+                    }
+                    /* hit error or eof, bail */
+                    goto lexed;
                 }
-                /* hit error or eof, bail */
-                goto lexed;
             default:
                 lexer->error = yajl_lex_invalid_char;
                 tok = yajl_tok_error;
@@ -795,6 +906,8 @@ yajl_tok yajl_lex_peek(yajl_lexer lexer, const unsigned char * jsonText,
     unsigned int strResume = lexer->strResume;
     int strHasEscapes = lexer->strHasEscapes;
     size_t strResumeOff = lexer->strResumeOff;
+    unsigned int cmtResume = lexer->cmtResume;
+    unsigned int cmtState = lexer->cmtState;
     yajl_tok tok;
 
     tok = yajl_lex_lex(lexer, jsonText, jsonTextLen, &offset,
@@ -805,6 +918,8 @@ yajl_tok yajl_lex_peek(yajl_lexer lexer, const unsigned char * jsonText,
     lexer->strResume = strResume;
     lexer->strHasEscapes = strHasEscapes;
     lexer->strResumeOff = strResumeOff;
+    lexer->cmtResume = cmtResume;
+    lexer->cmtState = cmtState;
     yajl_buf_truncate(lexer->buf, bufLen);
 
     return tok;

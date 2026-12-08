@@ -1,14 +1,23 @@
 """Tests for the ijson.basic_parse method"""
 
+import io
 import itertools
 import sys
 import threading
 from decimal import Decimal
 
 import pytest
+import ijson
 from ijson import common
 
 from .test_base import ARRAY_JSON, EMBEDDED_NUL_JSON, ARRAY_JSON_EVENTS, INCOMPLETE_JSONS, INCOMPLETE_JSON_TOKENS, INVALID_JSONS, JSON, JSON_EVENTS, SCALAR_JSON, SURROGATE_PAIRS_JSON, STRINGS_JSON
+
+
+def _get_yajl2_c_backend_or_skip():
+    try:
+        return ijson.get_backend("yajl2_c")
+    except ImportError:
+        pytest.skip("yajl2_c is not built")
 
 
 def _raises_json_error(adaptor, json, **kwargs):
@@ -217,6 +226,141 @@ def test_comments(adaptor):
     else:
         with pytest.raises(ValueError):
             adaptor.basic_parse(json, allow_comments=True)
+
+
+COMMENT_JSON_EVENTS = [
+    ('start_map', None), ('map_key', 'a'), ('number', 2), ('end_map', None),
+]
+
+
+@pytest.mark.parametrize("json", [
+    b'{"a": 2 /* a comment */}',
+    b'{"a": 2 /**/}',
+    b'{"a": 2 /* * */}',
+    b'{"a": 2 /* ** */}',
+    b'{"a": 2 /***/}',
+    b'\n\t /* c */ \n {"a": 2}',
+    b'/* c */{"a": 2}',
+    b'{"a"/* c */: 2}',
+    b'{"a": 2 /* c */}/* tail */',
+    b'{"a": 2}/* tail */',
+    b'{"a": 2}/* tail',
+    b'{"a": 2}/*',
+    b'{"a": 2}// tail\n',
+    b'{"a": 2}// tail',
+    b'{"a": 2}/* tail *',
+    b'{"a": 2}/* tail * /',
+    b'{"a": 2} /* * */',
+    b'{"a": 2}/*' + b'*' * 10 + b'/',
+    b'{"a": 2}/*' + b'*' * 10 + b'x*/',
+], ids=lambda j: repr(j))
+def test_comments_split_in_chunks(adaptor, json):
+    """Comments must not change parsing results when split across chunks.
+
+    The bundled yajl used to buffer a comment spanning chunks and re-lex it
+    from its opening slash on every chunk, but the events must stay the same
+    no matter where the chunk boundaries fall.
+    """
+    if not adaptor.backend.capabilities.c_comments:
+        pytest.skip("backend does not support comments")
+    assert COMMENT_JSON_EVENTS == adaptor.basic_parse(json, allow_comments=True)
+
+
+@pytest.mark.parametrize("json", [
+    b'{"a": 2 /* unclosed',
+    b'{"a": 2 // unclosed',
+    b'{"a": 2 /*',
+    b'{"a": 2 /* unclosed *',
+    b'{"a": 2 /* c * /',
+    b'/* unclosed',
+    b'// unclosed',
+], ids=lambda j: repr(j))
+def test_unclosed_comments_raise(adaptor, json):
+    """Comments that run past the input must not be silently swallowed."""
+    if not adaptor.backend.capabilities.c_comments:
+        pytest.skip("backend does not support comments")
+    with pytest.raises(common.IncompleteJSONError):
+        adaptor.basic_parse(json, allow_comments=True)
+
+
+@pytest.mark.parametrize("json", [
+    b'{"a": 2} /* tail */',
+    b'{"a": 2} // tail\n',
+    b'{"a": 2} /* tail */ /* another */',
+    b'{"a": 2} /* unterminated',
+    b'{"a": 2} // unterminated',
+    b'{"a": 2}/*',
+    b'{"a": 2}/* u',
+    b'{"a": 2}/* un *',
+    b'{"a": 2}/* un * /',
+], ids=lambda j: repr(j))
+def test_trailing_comments_are_ignored(adaptor, json):
+    """Comments after a complete value are ignored, even unterminated ones
+    (yajl accepts them, like it does for trailing garbage)."""
+    if not adaptor.backend.capabilities.c_comments:
+        pytest.skip("backend does not support comments")
+    assert COMMENT_JSON_EVENTS == adaptor.basic_parse(json, allow_comments=True)
+
+
+@pytest.mark.parametrize("buf_size", (1, 2, 3, 4, 5, 7, 16, 64, 128))
+@pytest.mark.parametrize("json,expected", [
+    (b'{"a": 2 /* comment */}', 'events'),
+    (b'{"a": 2 /*' + b'*' * 40 + b'/}', 'events'),
+    (b'{"a": 2 /*' + b'x' * 40 + b'*/}', 'events'),
+    (b'{"a": 2 // comment\n}', 'events'),
+    (b'{"a": 2 // ' + b'x' * 40 + b'\n}', 'events'),
+    (b' {"a": 2} // trailing', 'events'),
+    (b'{"a": 2 /* unclosed', common.IncompleteJSONError),
+    (b'{"a": 2 // unclosed', common.IncompleteJSONError),
+    (b'{"a": 2 /* ' + b'x' * 40, common.IncompleteJSONError),
+    (b'{"a": 2 /* ' + b'x' * 40 + b'*', common.IncompleteJSONError),
+], ids=lambda v: repr(v)[:60])
+def test_comment_chunk_boundaries(json, expected, buf_size):
+    """Same comment, every possible chunk boundary, always the same result."""
+    backend = _get_yajl2_c_backend_or_skip()
+    file_obj = io.BytesIO(json)
+    if expected == 'events':
+        assert COMMENT_JSON_EVENTS == list(
+            backend.basic_parse_gen(file_obj, buf_size=buf_size, allow_comments=True))
+    else:
+        with pytest.raises(expected):
+            list(backend.basic_parse_gen(file_obj, buf_size=buf_size, allow_comments=True))
+
+
+@pytest.mark.parametrize("json", [
+    b'{"a": 2 /* unclosed',
+    b'{"a": 2 // unclosed',
+    b'{"a": 2 /*',
+    b'{"a": 2 /* unclosed *',
+    b'{"a": 2 /* c * /',
+    b'/* unclosed',
+    b'// unclosed',
+], ids=lambda j: repr(j))
+def test_unclosed_comments_raise(adaptor, json):
+    """Comments that run past the input must not be silently swallowed."""
+    if not adaptor.backend.capabilities.c_comments:
+        pytest.skip("backend does not support comments")
+    with pytest.raises(common.IncompleteJSONError):
+        adaptor.basic_parse(json, allow_comments=True)
+
+
+@pytest.mark.parametrize("json", [
+    b'{"a": 2} /* tail */',
+    b'{"a": 2} // tail\n',
+    b'{"a": 2} /* tail */ /* another */',
+    b'{"a": 2} /* unterminated',
+    b'{"a": 2} // unterminated',
+    b'{"a": 2}/*',
+    b'{"a": 2}/* u',
+    b'{"a": 2}/* un *',
+    b'{"a": 2}/* un * /',
+], ids=lambda j: repr(j))
+def test_trailing_comments_are_ignored(adaptor, json):
+    """Comments after a complete value are ignored, even unterminated ones
+    (yajl accepts them, like it does for trailing garbage)."""
+    if not adaptor.backend.capabilities.c_comments:
+        pytest.skip("backend does not support comments")
+    assert COMMENT_JSON_EVENTS == adaptor.basic_parse(json, allow_comments=True)
 
 
 def test_multiple_values_raises_if_not_supported(adaptor):

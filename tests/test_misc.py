@@ -1,5 +1,7 @@
 import collections
 import gc
+import time
+import tracemalloc
 import importlib.util
 import io
 import platform
@@ -91,6 +93,55 @@ class TestMisc:
                 return 0
 
         assert [("start_array", None), ("end_array", None)] == list(backend.basic_parse(ReleasingReadinto(), buf_size=16))
+
+    @pytest.mark.parametrize("comment", [
+        pytest.param(b'/* {} */'.replace(b'{}', b'x' * (32 * 1024 * 1024)), id="block-32MiB"),
+        pytest.param(b'// {}\n'.replace(b'{}', b'x' * (32 * 1024 * 1024)), id="line-32MiB"),
+    ])
+    def test_yajl2_c_long_comment_is_linear(self, comment):
+        """A comment spanning many chunks must not be re-scanned per chunk.
+
+        The bundled yajl used to buffer a comment crossing a chunk boundary
+        and lex it again from its opening slash for every chunk, making
+        parsing quadratic in the comment's length and growing memory with it.
+        """
+        backend = _get_yajl2_c_backend_or_skip()
+        json = b'{"a": 2 ' + comment + b'}'
+        expected = [('start_map', None), ('map_key', 'a'), ('number', 2), ('end_map', None)]
+
+        start = time.perf_counter()
+        events = list(backend.basic_parse_gen(io.BytesIO(json), buf_size=64 * 1024,
+                                              allow_comments=True))
+        elapsed = time.perf_counter() - start
+
+        assert expected == events
+        # Quadratic behavior took tens of seconds; a generous bound avoids
+        # flagging slow or heavily loaded machines.
+        assert elapsed < 0.5, f"parsing a {len(comment)} byte comment took {elapsed:.2f}s"
+
+    @pytest.mark.parametrize("comment", [
+        pytest.param(b'/* {} */'.replace(b'{}', b'x' * (8 * 1024 * 1024)), id="block-8MiB"),
+        pytest.param(b'// {}\n'.replace(b'{}', b'x' * (8 * 1024 * 1024)), id="line-8MiB"),
+    ])
+    def test_yajl2_c_long_comment_memory_is_bounded(self, comment):
+        """The memory the lexer keeps for a comment must not grow with it."""
+        backend = _get_yajl2_c_backend_or_skip()
+        json = b'{"a": 2 ' + comment + b'}'
+
+        def peak_alloc():
+            gc.collect()
+            tracemalloc.start()
+            tracemalloc.reset_peak()
+            base = tracemalloc.get_traced_memory()[0]
+            list(backend.basic_parse_gen(io.BytesIO(json), buf_size=64 * 1024,
+                                         allow_comments=True))
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            return peak - base
+
+        # The mutation-point is unaffected; what matters is the parser's own
+        # allocation, which shouldn't scale with the comment's size.
+        assert peak_alloc() < 4 * 1024 * 1024
 
 
 class TestObjectBuilder:
